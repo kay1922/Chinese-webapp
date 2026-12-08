@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
+import hashlib
+import hmac
 import logging
 import random
+import secrets
 import sqlite3
+import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,7 +15,7 @@ from typing import Optional
 
 import openpyxl
 import uvicorn
-from fastapi import FastAPI, Cookie, Request, Response, HTTPException
+from fastapi import FastAPI, Depends, Request, Response, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from gtts import gTTS
@@ -66,6 +72,26 @@ def init_db():
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_user_name ON user_stats(name)")
         except sqlite3.DatabaseError:
             logger.warning("Could not create unique index on user_stats.name (duplicate names?)")
+        # migrate: password login
+        for col in ("password_hash TEXT", "must_change_password INTEGER DEFAULT 0"):
+            try:
+                conn.execute(f"ALTER TABLE user_stats ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id    INTEGER NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        # named users without a password get the default one and must change it on first login
+        for (uid,) in conn.execute(
+            "SELECT user_id FROM user_stats WHERE name IS NOT NULL AND password_hash IS NULL"
+        ).fetchall():
+            conn.execute("UPDATE user_stats SET password_hash=?, must_change_password=1 WHERE user_id=?",
+                         (hash_password(DEFAULT_PASSWORD), uid))
+            logger.info("Set default password for user %d", uid)
 
 def db():
     return sqlite3.connect(DB_FILE)
@@ -182,19 +208,114 @@ def get_audio_path(word: dict) -> Path:
         gTTS(text=word["simplified"], lang="zh-CN").save(str(path))
     return path
 
-# ── Session helpers ────────────────────────────────────────────────────────────
-def uid_from_cookie(user_id: Optional[str]) -> Optional[int]:
-    if user_id and user_id.isdigit():
-        uid = int(user_id)
-        with db() as conn:
-            if conn.execute("SELECT 1 FROM user_stats WHERE user_id=?", (uid,)).fetchone():
-                return uid
-    return None
+# ── Auth ───────────────────────────────────────────────────────────────────────
+DEFAULT_PASSWORD   = "admin"
+MIN_PASSWORD_LEN   = 8
+SESSION_COOKIE     = "session"
+SESSION_DAYS       = 365
+LOGIN_WINDOW_SECS  = 15 * 60
+MAX_FAILS_PER_IP   = 5
+MAX_FAILS_GLOBAL   = 30
 
-COOKIE_OPTS = dict(max_age=365 * 24 * 3600, httponly=True, samesite="lax", path="/", secure=True)
+COOKIE_OPTS = dict(max_age=SESSION_DAYS * 24 * 3600, httponly=True, samesite="lax", path="/", secure=True)
 
-def set_uid_cookie(response: Response, uid: int):
-    response.set_cookie("user_id", str(uid), **COOKIE_OPTS)
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt$16384$8$1${salt.hex()}${digest.hex()}"
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _algo, n, r, p, salt, digest = stored.split("$")
+        calc = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p))
+    except (ValueError, AttributeError):
+        return False
+    return hmac.compare_digest(calc.hex(), digest)
+
+# verified against when the name is unknown, so response time doesn't reveal valid names
+_DUMMY_HASH = hash_password(secrets.token_hex(16))
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def create_session(uid: int) -> str:
+    token = secrets.token_urlsafe(32)
+    now = datetime.now()
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at<?", (now.isoformat(),))
+        conn.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)",
+                     (_token_hash(token), uid, (now + timedelta(days=SESSION_DAYS)).isoformat()))
+    return token
+
+def session_user(token: Optional[str]) -> Optional[dict]:
+    """Return {user_id, name, must_change_password} for a valid session token, else None.
+    Expiry slides forward (written at most once a day) so active users stay logged in."""
+    if not token:
+        return None
+    th, now = _token_hash(token), datetime.now()
+    with db() as conn:
+        row = conn.execute("""
+            SELECT s.user_id, s.expires_at, u.name, u.must_change_password
+            FROM sessions s JOIN user_stats u ON u.user_id = s.user_id
+            WHERE s.token_hash=?
+        """, (th,)).fetchone()
+        if not row or row[1] < now.isoformat():
+            return None
+        new_expiry = now + timedelta(days=SESSION_DAYS)
+        if row[1] < (new_expiry - timedelta(days=1)).isoformat():
+            conn.execute("UPDATE sessions SET expires_at=? WHERE token_hash=?", (new_expiry.isoformat(), th))
+    return {"user_id": row[0], "name": row[2], "must_change_password": bool(row[3])}
+
+def current_uid(request: Request) -> int:
+    """Logged-in user; allowed even while a password change is pending."""
+    user = session_user(request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        raise HTTPException(401, "Not logged in")
+    return user["user_id"]
+
+def require_uid(request: Request) -> int:
+    """Logged-in user who has already replaced the default password."""
+    user = session_user(request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        raise HTTPException(401, "Not logged in")
+    if user["must_change_password"]:
+        raise HTTPException(403, "password_change_required")
+    return user["user_id"]
+
+# brute-force throttle (in memory; resets on restart)
+_login_fails: dict = {}
+_login_lock = threading.Lock()
+
+def client_ip(request: Request) -> str:
+    # nginx overwrites X-Real-IP; the app port itself is bound to 127.0.0.1
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
+
+def _recent_fails(now: float) -> None:
+    for ip in list(_login_fails):
+        _login_fails[ip] = [t for t in _login_fails[ip] if now - t < LOGIN_WINDOW_SECS]
+        if not _login_fails[ip]:
+            del _login_fails[ip]
+
+def login_blocked(ip: str) -> bool:
+    with _login_lock:
+        _recent_fails(time.time())
+        total = sum(len(v) for v in _login_fails.values())
+        return len(_login_fails.get(ip, [])) >= MAX_FAILS_PER_IP or total >= MAX_FAILS_GLOBAL
+
+def record_login_fail(ip: str) -> None:
+    with _login_lock:
+        _login_fails.setdefault(ip, []).append(time.time())
+
+def reset_password(name: str) -> bool:
+    """CLI recovery: set the default password again and log out all sessions."""
+    with db() as conn:
+        row = conn.execute("SELECT user_id FROM user_stats WHERE name=?", (name,)).fetchone()
+        if not row:
+            return False
+        conn.execute("UPDATE user_stats SET password_hash=?, must_change_password=1 WHERE user_id=?",
+                     (hash_password(DEFAULT_PASSWORD), row[0]))
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (row[0],))
+    return True
 
 # ── App ────────────────────────────────────────────────────────────────────────
 @asynccontextmanager
@@ -207,18 +328,17 @@ app = FastAPI(lifespan=lifespan)
 
 @app.middleware("http")
 async def refresh_session_cookie(request: Request, call_next):
-    """Re-stamp the cookie on every response so active users never get logged out.
-    Skip if the endpoint already wrote a new user_id cookie (login / logout / switch)."""
+    """Re-stamp the session cookie on successful responses so active users never get logged out.
+    Skip if the endpoint already wrote the cookie itself (login / logout)."""
     response = await call_next(request)
     endpoint_set_cookie = any(
-        b"user_id=" in value
+        f"{SESSION_COOKIE}=".encode() in value
         for name, value in response.raw_headers
         if name.lower() == b"set-cookie"
     )
-    if not endpoint_set_cookie:
-        uid_str = request.cookies.get("user_id")
-        if uid_str and uid_str.isdigit():
-            response.set_cookie("user_id", uid_str, **COOKIE_OPTS)
+    token = request.cookies.get(SESSION_COOKIE)
+    if token and not endpoint_set_cookie and response.status_code < 400:
+        response.set_cookie(SESSION_COOKIE, token, **COOKIE_OPTS)
     return response
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -229,67 +349,66 @@ NO_CACHE = {"Cache-Control": "no-store, no-cache, must-revalidate"}
 def index():
     return FileResponse(STATIC_DIR / "index.html", headers=NO_CACHE)
 
-# ── User management ────────────────────────────────────────────────────────────
+# ── Auth endpoints ─────────────────────────────────────────────────────────────
 @app.get("/api/me")
-def me(user_id: Optional[str] = Cookie(default=None)):
-    uid = uid_from_cookie(user_id)
-    if uid is None:
-        return {"user_id": None, "name": None}
-    s = get_user_stats(uid)
-    return {"user_id": uid, "name": s["name"]}
+def me(request: Request):
+    user = session_user(request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        return {"user_id": None, "name": None, "must_change_password": False}
+    return user
 
-@app.get("/api/users")
-def list_users():
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT user_id, name FROM user_stats WHERE name IS NOT NULL ORDER BY name COLLATE NOCASE"
-        ).fetchall()
-    return [{"id": r[0], "name": r[1]} for r in rows]
-
-class CreateUserBody(BaseModel):
+class LoginBody(BaseModel):
     name: str
+    password: str
 
-@app.post("/api/users/create")
-def create_user(body: CreateUserBody, response: Response):
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(400, "Name required")
+@app.post("/api/login")
+def login(body: LoginBody, request: Request, response: Response):
+    ip = client_ip(request)
+    if login_blocked(ip):
+        raise HTTPException(429, "Too many attempts. Try again in 15 minutes.")
     with db() as conn:
-        existing = conn.execute("SELECT user_id FROM user_stats WHERE name=?", (name,)).fetchone()
-        if existing:
-            uid = existing[0]
-        else:
-            try:
-                conn.execute("INSERT INTO user_stats (name, last_active) VALUES (?,?)",
-                             (name, datetime.now().isoformat()))
-                uid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            except sqlite3.IntegrityError:
-                uid = conn.execute("SELECT user_id FROM user_stats WHERE name=?", (name,)).fetchone()[0]
-    set_uid_cookie(response, uid)
-    return {"user_id": uid, "name": name}
+        row = conn.execute(
+            "SELECT user_id, name, password_hash, must_change_password FROM user_stats "
+            "WHERE name=? COLLATE NOCASE AND password_hash IS NOT NULL LIMIT 1",
+            (body.name.strip(),)
+        ).fetchone()
+    ok = verify_password(body.password, row[2] if row else _DUMMY_HASH)
+    if not row or not ok:
+        record_login_fail(ip)
+        logger.warning("Failed login from %s", ip)
+        raise HTTPException(401, "Wrong name or password")
+    response.set_cookie(SESSION_COOKIE, create_session(row[0]), **COOKIE_OPTS)
+    response.delete_cookie("user_id", path="/")  # legacy cookie
+    return {"user_id": row[0], "name": row[1], "must_change_password": bool(row[3])}
 
-class SelectUserBody(BaseModel):
-    user_id: int
+class PasswordBody(BaseModel):
+    current: str = ""
+    new: str
 
-@app.post("/api/users/select")
-def select_user(body: SelectUserBody, response: Response):
+@app.post("/api/password")
+def change_password(body: PasswordBody, request: Request, uid: int = Depends(current_uid)):
     with db() as conn:
-        row = conn.execute("SELECT name FROM user_stats WHERE user_id=?", (body.user_id,)).fetchone()
-    if not row:
-        raise HTTPException(404)
-    set_uid_cookie(response, body.user_id)
-    return {"user_id": body.user_id, "name": row[0]}
+        stored, must_change = conn.execute(
+            "SELECT password_hash, must_change_password FROM user_stats WHERE user_id=?", (uid,)
+        ).fetchone()
+    # right after logging in with the default password, the current one isn't asked again
+    if not must_change and not verify_password(body.current, stored):
+        raise HTTPException(400, "Current password is wrong")
+    if len(body.new) < MIN_PASSWORD_LEN:
+        raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LEN} characters")
+    if body.new == DEFAULT_PASSWORD or verify_password(body.new, stored):
+        raise HTTPException(400, "Choose a different password")
+    with db() as conn:
+        conn.execute("UPDATE user_stats SET password_hash=?, must_change_password=0 WHERE user_id=?",
+                     (hash_password(body.new), uid))
+        # log out every other device
+        conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash!=?",
+                     (uid, _token_hash(request.cookies.get(SESSION_COOKIE, ""))))
+    return {"ok": True}
 
 # ── Stats ──────────────────────────────────────────────────────────────────────
-def require_uid(user_id: Optional[str]) -> int:
-    uid = uid_from_cookie(user_id)
-    if uid is None:
-        raise HTTPException(401, "No user selected")
-    return uid
-
 @app.get("/api/stats")
-def stats_api(user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
+def stats_api(uid: int = Depends(require_uid)):
     s   = get_user_stats(uid)
     now = datetime.now().isoformat()
     with db() as conn:
@@ -306,8 +425,7 @@ def stats_api(user_id: Optional[str] = Cookie(default=None)):
 
 # ── Study ──────────────────────────────────────────────────────────────────────
 @app.get("/api/study/next")
-def study_next(user_id: Optional[str] = Cookie(default=None)):
-    uid  = require_uid(user_id)
+def study_next(uid: int = Depends(require_uid)):
     word = get_next_word(uid)
     with db() as conn:
         seen_count = conn.execute("SELECT COUNT(*) FROM user_progress WHERE user_id=?", (uid,)).fetchone()[0]
@@ -322,8 +440,7 @@ class RateBody(BaseModel):
     quality: int  # 0=forgot 1=hard 2=easy
 
 @app.post("/api/study/rate")
-def study_rate(body: RateBody, user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
+def study_rate(body: RateBody, uid: int = Depends(require_uid)):
     if body.word_id not in WORD_BY_ID:
         raise HTTPException(404, "Unknown word")
     update_word_progress(uid, body.word_id, body.quality > 0, hard=body.quality == 1)
@@ -338,8 +455,7 @@ def quiz_correct_text(word: dict, direction: str) -> str:
     return first_english(word) if direction == "zh_to_en" else word["simplified"]
 
 @app.get("/api/quiz/next")
-def quiz_next(user_id: Optional[str] = Cookie(default=None)):
-    uid       = require_uid(user_id)
+def quiz_next(uid: int = Depends(require_uid)):
     word      = get_next_word(uid)
     direction = random.choice(["zh_to_en", "en_to_zh"])
     correct   = quiz_correct_text(word, direction)
@@ -374,8 +490,7 @@ class AnswerBody(BaseModel):
     direction: str
 
 @app.post("/api/quiz/answer")
-def quiz_answer(body: AnswerBody, user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
+def quiz_answer(body: AnswerBody, uid: int = Depends(require_uid)):
     if body.word_id not in WORD_BY_ID or body.direction not in ("zh_to_en", "en_to_zh"):
         raise HTTPException(404, "Unknown word")
     correct = quiz_correct_text(WORD_BY_ID[body.word_id], body.direction)
@@ -388,8 +503,7 @@ def quiz_answer(body: AnswerBody, user_id: Optional[str] = Cookie(default=None))
 MATCH_PAIRS = 5
 
 @app.get("/api/match/next")
-def match_next(user_id: Optional[str] = Cookie(default=None)):
-    uid   = require_uid(user_id)
+def match_next(uid: int = Depends(require_uid)):
     words = pick_match_words(uid, MATCH_PAIRS)
     return {
         "pairs": [
@@ -406,8 +520,7 @@ class MatchAttemptBody(BaseModel):
     py_word_id: int
 
 @app.post("/api/match/attempt")
-def match_attempt(body: MatchAttemptBody, user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
+def match_attempt(body: MatchAttemptBody, uid: int = Depends(require_uid)):
     if body.zh_word_id not in WORD_BY_ID or body.py_word_id not in WORD_BY_ID:
         raise HTTPException(404, "Unknown word")
     ok = body.zh_word_id == body.py_word_id
@@ -422,15 +535,14 @@ def match_attempt(body: MatchAttemptBody, user_id: Optional[str] = Cookie(defaul
 
 # ── Audio ──────────────────────────────────────────────────────────────────────
 @app.get("/api/audio/{word_id}")
-def audio(word_id: int):
+def audio(word_id: int, uid: int = Depends(require_uid)):
     if word_id not in WORD_BY_ID:
         raise HTTPException(404)
     return FileResponse(get_audio_path(WORD_BY_ID[word_id]), media_type="audio/mpeg")
 
 # ── Reset ──────────────────────────────────────────────────────────────────────
 @app.get("/api/leaderboard")
-def leaderboard(user_id: Optional[str] = Cookie(default=None)):
-    uid = uid_from_cookie(user_id)
+def leaderboard(uid: int = Depends(require_uid)):
     with db() as conn:
         users = conn.execute("""
             SELECT s.user_id, s.name, s.total_correct, s.total_wrong, s.streak,
@@ -456,26 +568,29 @@ def leaderboard(user_id: Optional[str] = Cookie(default=None)):
     return rows
 
 @app.post("/api/reset")
-def reset(user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
+def reset(uid: int = Depends(require_uid)):
     with db() as conn:
         conn.execute("DELETE FROM user_progress WHERE user_id=?", (uid,))
         conn.execute("UPDATE user_stats SET total_correct=0,total_wrong=0,streak=0 WHERE user_id=?", (uid,))
     return {"ok": True}
 
 @app.post("/api/logout")
-def logout(response: Response):
-    response.delete_cookie("user_id", path="/")
-    return {"ok": True}
-
-@app.post("/api/account/delete")
-def delete_account(response: Response, user_id: Optional[str] = Cookie(default=None)):
-    uid = require_uid(user_id)
-    with db() as conn:
-        conn.execute("DELETE FROM user_progress WHERE user_id=?", (uid,))
-        conn.execute("DELETE FROM user_stats WHERE user_id=?", (uid,))
+def logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        with db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (_token_hash(token),))
+    response.delete_cookie(SESSION_COOKIE, path="/")
     response.delete_cookie("user_id", path="/")
     return {"ok": True}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+    if len(sys.argv) == 3 and sys.argv[1] == "reset-password":
+        # recovery: docker exec chineesebot python web.py reset-password <name>
+        init_db()
+        if reset_password(sys.argv[2]):
+            print(f"Password for {sys.argv[2]} reset to the default; change it on next login.")
+        else:
+            sys.exit(f"No user named {sys.argv[2]!r}")
+    else:
+        uvicorn.run(app, host="0.0.0.0", port=8080)

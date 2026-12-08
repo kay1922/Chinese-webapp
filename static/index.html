@@ -77,14 +77,14 @@
     .btn-hard      { background: var(--orange-light); color: var(--orange); font-size: 17px; }
     .btn-easy      { background: var(--green-light);  color: var(--green);  font-size: 17px; }
 
-    /* ── User list buttons ── */
-    .user-btn {
-      border: 2px solid var(--border); border-radius: 16px; padding: 16px 20px;
-      font-size: 17px; font-weight: 600; background: var(--card);
-      cursor: pointer; transition: all .15s; text-align: left;
-      display: flex; align-items: center; gap: 12px; color: var(--text);
+    /* ── Forms ── */
+    .text-input {
+      border: 2px solid var(--border); border-radius: 14px; padding: 15px 16px;
+      font-size: 17px; width: 100%; outline: none; background: var(--card); color: var(--text);
     }
-    .user-btn:active { transform: scale(0.98); background: #f5f5f5; }
+    .text-input:focus { border-color: var(--red); }
+    .form-error { color: var(--red); font-size: 14px; text-align: center; min-height: 18px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 
     /* ── Chinese display ── */
     .hanzi  { font-size: 76px; line-height: 1.1; text-align: center; }
@@ -200,23 +200,39 @@
 <body>
 <div id="app" class="no-tabs">
 
-  <!-- ══ USER PICKER ══════════════════════════════════════════════════════════ -->
-  <div id="screen-users" class="screen active" style="justify-content:center;padding:32px 20px">
+  <!-- ══ LOGIN ═══════════════════════════════════════════════════════════════ -->
+  <div id="screen-login" class="screen active" style="justify-content:center;padding:32px 20px">
     <div style="text-align:center;margin-bottom:32px">
       <div style="font-size:52px">🇨🇳</div>
       <h1 style="font-size:28px;font-weight:800;margin-top:8px">HSK1 Chinese</h1>
-      <p class="text-muted" style="margin-top:4px">Who's learning today?</p>
+      <p class="text-muted" style="margin-top:4px">Log in to continue</p>
     </div>
+    <form class="flex flex-col gap-10" onsubmit="event.preventDefault(); login()">
+      <input id="login-name" class="text-input" type="text" name="username" placeholder="Name"
+             autocomplete="username" autocapitalize="none" autocorrect="off" required>
+      <input id="login-pass" class="text-input" type="password" name="password" placeholder="Password"
+             autocomplete="current-password" required>
+      <p id="login-error" class="form-error"></p>
+      <button class="btn btn-primary" type="submit" id="login-btn">Log in</button>
+    </form>
+  </div>
 
-    <div id="user-list" class="flex flex-col gap-10"></div>
-
-    <div id="new-user-form" class="flex flex-col gap-10 mt-16" style="display:none!important">
-      <input id="name-input" type="text" placeholder="Your name…"
-             style="border:2px solid var(--border);border-radius:14px;padding:16px;font-size:18px;width:100%;outline:none;text-align:center"
-             maxlength="24" oninput="this.style.borderColor='var(--red)'">
-      <button class="btn btn-primary" onclick="createUser()">Start Learning →</button>
-      <button class="btn btn-outline" onclick="hideNewUserForm()">Cancel</button>
+  <!-- ══ CHANGE PASSWORD ═════════════════════════════════════════════════════ -->
+  <div id="screen-password" class="screen" style="justify-content:center;padding:32px 20px">
+    <div style="text-align:center;margin-bottom:24px">
+      <div style="font-size:44px">🔑</div>
+      <h1 style="font-size:24px;font-weight:800;margin-top:8px">Change password</h1>
+      <p class="text-muted" id="pw-hint" style="margin-top:4px"></p>
     </div>
+    <form class="flex flex-col gap-10" onsubmit="event.preventDefault(); changePassword()">
+      <input id="pw-username" class="sr-only" type="text" name="username" autocomplete="username" tabindex="-1" aria-hidden="true">
+      <input id="pw-current" class="text-input" type="password" placeholder="Current password" autocomplete="current-password">
+      <input id="pw-new" class="text-input" type="password" placeholder="New password (8+ characters)" autocomplete="new-password">
+      <input id="pw-confirm" class="text-input" type="password" placeholder="Repeat new password" autocomplete="new-password">
+      <p id="pw-error" class="form-error"></p>
+      <button class="btn btn-primary" type="submit">Save password</button>
+      <button class="btn btn-outline" type="button" id="pw-cancel"></button>
+    </form>
   </div>
 
   <!-- ══ HOME ════════════════════════════════════════════════════════════════ -->
@@ -236,7 +252,7 @@
     <div class="card mt-12">
       <div class="flex justify-between items-center" style="margin-bottom:10px">
         <span class="section-label" style="margin:0">Your Progress</span>
-        <span style="font-weight:700;font-size:15px" id="home-fraction">—/150</span>
+        <span style="font-weight:700;font-size:15px" id="home-fraction">—</span>
       </div>
       <div class="prog-wrap"><div class="prog-fill" id="home-prog" style="width:0%"></div></div>
       <div class="flex justify-between mt-8">
@@ -421,24 +437,7 @@
             style="color:var(--red);border-color:var(--red)"
             onclick="confirmReset()">🔄 Reset My Progress</button>
 
-    <button class="btn btn-outline mt-8" onclick="switchUser()">👤 Switch User</button>
-
-    <div style="margin-top:32px;padding-top:16px;border-top:1px solid var(--border)">
-      <p class="text-muted text-center" style="margin-bottom:10px;font-size:13px">Danger zone</p>
-      <button class="btn btn-outline" id="delete-btn"
-              style="color:var(--muted);border-color:var(--border)"
-              onclick="deleteStep1()">🗑 Delete Account</button>
-      <div id="delete-confirm" style="display:none;margin-top:8px">
-        <p class="text-center" style="font-size:14px;color:var(--red);margin-bottom:8px">
-          ⚠️ This permanently deletes <b id="delete-name">your</b> account and all progress.
-        </p>
-        <div class="flex gap-8">
-          <button class="btn btn-outline" style="flex:1" onclick="deleteCancel()">Cancel</button>
-          <button class="btn" style="flex:1;background:var(--red);color:#fff"
-                  onclick="deleteConfirm()">Delete forever</button>
-        </div>
-      </div>
-    </div>
+    <button class="btn btn-outline mt-8" onclick="showPasswordScreen(false)">🔑 Change Password</button>
   </div>
 
 </div>
@@ -471,6 +470,7 @@ let studyWord = null;
 let quizWord  = null;
 let qCorrect  = 0, qWrong = 0;
 let audioEl   = null;
+let userName  = null;
 
 // ── API ──────────────────────────────────────────────────────────────────────
 async function api(method, path, body) {
@@ -480,8 +480,12 @@ async function api(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!r.ok) {
-    const txt = await r.text();
-    throw new Error(txt);
+    let detail = null;
+    try { detail = (await r.json()).detail; } catch (_) {}
+    if (typeof detail !== 'string') detail = `Request failed (${r.status})`;
+    if (r.status === 401 && path !== '/api/login') showLogin();
+    else if (r.status === 403 && detail === 'password_change_required') showPasswordScreen(true);
+    throw new Error(detail);
   }
   return r.json();
 }
@@ -508,76 +512,80 @@ function setTab(id) {
 function show(id) { document.getElementById(id).style.removeProperty('display'); }
 function hide(id) { document.getElementById(id).style.display = 'none'; }
 
-// ── User picker ───────────────────────────────────────────────────────────────
-async function loadUserPicker() {
-  document.getElementById('app').classList.add('no-tabs');
-  document.getElementById('tab-bar').classList.add('hidden');
-  hide('new-user-form');
-  show('user-list');
-  document.getElementById('name-input').value = '';
-  setTab('users');
-
-  const users = await api('GET', '/api/users');
-  const list  = document.getElementById('user-list');
-  list.innerHTML = '';
-
-  users.forEach(u => {
-    const btn = document.createElement('button');
-    btn.className = 'user-btn';
-    const icon = document.createElement('span');
-    icon.style.fontSize = '28px';
-    icon.textContent = '👤';
-    const name = document.createElement('span');
-    name.textContent = u.name;
-    btn.append(icon, name);
-    btn.onclick = () => selectUser(u.id, u.name);
-    list.appendChild(btn);
-  });
-
-  const addBtn = document.createElement('button');
-  addBtn.className = 'user-btn';
-  addBtn.innerHTML = `<span style="font-size:28px">➕</span><span>New user</span>`;
-  addBtn.onclick   = showNewUserForm;
-  list.appendChild(addBtn);
+// ── Auth ──────────────────────────────────────────────────────────────────────
+function setTabsVisible(visible) {
+  document.getElementById('app').classList.toggle('no-tabs', !visible);
+  document.getElementById('tab-bar').classList.toggle('hidden', !visible);
 }
 
-function showNewUserForm() {
-  hide('user-list');
-  show('new-user-form');
-  document.getElementById('name-input').focus();
+function showLogin() {
+  setTabsVisible(false);
+  setTab('login');
+  document.getElementById('login-pass').value = '';
+  document.getElementById('login-error').textContent = '';
 }
 
-function hideNewUserForm() {
-  show('user-list');
-  hide('new-user-form');
+async function login() {
+  const err = document.getElementById('login-error');
+  const btn = document.getElementById('login-btn');
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    const me = await api('POST', '/api/login', {
+      name:     document.getElementById('login-name').value.trim(),
+      password: document.getElementById('login-pass').value,
+    });
+    document.getElementById('login-pass').value = '';
+    userName = me.name;
+    if (me.must_change_password) showPasswordScreen(true); else enterApp();
+  } catch (e) {
+    err.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
-async function createUser() {
-  const name = document.getElementById('name-input').value.trim();
-  if (!name) return;
-  await api('POST', '/api/users/create', { name });
-  enterApp();
+function showPasswordScreen(forced) {
+  setTabsVisible(!forced);
+  setTab('password');
+  ['pw-current', 'pw-new', 'pw-confirm'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('pw-error').textContent = '';
+  document.getElementById('pw-username').value = userName || '';
+  document.getElementById('pw-hint').textContent = forced
+    ? 'You are using the default password. Please choose a new one.'
+    : 'Other devices will be logged out.';
+  document.getElementById('pw-current').style.display = forced ? 'none' : '';
+  const cancel = document.getElementById('pw-cancel');
+  cancel.textContent = forced ? '↩ Log out' : 'Cancel';
+  cancel.onclick     = forced ? logout : showStats;
 }
 
-async function selectUser(id) {
-  await api('POST', '/api/users/select', { user_id: id });
-  enterApp();
+async function changePassword() {
+  const err  = document.getElementById('pw-error');
+  const cur  = document.getElementById('pw-current').value;
+  const nw   = document.getElementById('pw-new').value;
+  const conf = document.getElementById('pw-confirm').value;
+  err.textContent = '';
+  if (nw.length < 8)  { err.textContent = 'Password must be at least 8 characters'; return; }
+  if (nw !== conf)    { err.textContent = "Passwords don't match"; return; }
+  try {
+    await api('POST', '/api/password', { current: cur, new: nw });
+    enterApp();
+  } catch (e) {
+    err.textContent = e.message;
+  }
 }
 
 function enterApp() {
-  document.getElementById('app').classList.remove('no-tabs');
-  document.getElementById('tab-bar').classList.remove('hidden');
+  setTabsVisible(true);
   showHome();
 }
 
 async function logout() {
-  await api('POST', '/api/logout');
-  document.getElementById('app').classList.add('no-tabs');
-  document.getElementById('tab-bar').classList.add('hidden');
-  await loadUserPicker();
+  try { await api('POST', '/api/logout'); } catch (_) {}
+  userName = null;
+  showLogin();
 }
-
-function switchUser() { logout(); }
 
 // ── Home ──────────────────────────────────────────────────────────────────────
 async function showHome() {
@@ -736,9 +744,8 @@ async function showStats() {
     const medals = ['🥇','🥈','🥉'];
     const list = document.getElementById('leaderboard-list');
     list.innerHTML = '';
-    if (lb.length <= 1) {
-      list.innerHTML = '<p class="text-muted text-center" style="padding:8px">No other users yet</p>';
-    } else {
+    document.getElementById('leaderboard-card').style.display = lb.length <= 1 ? 'none' : '';
+    {
       lb.forEach(r => {
         const row = document.createElement('div');
         row.className = 'lb-row' + (r.is_me ? ' me' : '');
@@ -759,7 +766,7 @@ async function showStats() {
 
         const meta = document.createElement('span');
         meta.className = 'lb-meta';
-        meta.append(`${r.learned}/150 words`, document.createElement('br'),
+        meta.append(`${r.learned}/${s.total} words`, document.createElement('br'),
                     `${r.accuracy}% acc · ${r.streak}🔥`);
 
         row.append(rank, name, meta);
@@ -773,23 +780,6 @@ async function confirmReset() {
   if (!confirm('Reset all your progress? Cannot be undone.')) return;
   await api('POST', '/api/reset');
   await showStats();
-}
-
-async function deleteStep1() {
-  const me = await api('GET', '/api/me');
-  document.getElementById('delete-name').textContent = me.name ? `${me.name}'s` : 'your';
-  document.getElementById('delete-btn').style.display = 'none';
-  show('delete-confirm');
-}
-
-function deleteCancel() {
-  hide('delete-confirm');
-  show('delete-btn');
-}
-
-async function deleteConfirm() {
-  await api('POST', '/api/account/delete');
-  await loadUserPicker();
 }
 
 // ── Write ─────────────────────────────────────────────────────────────────────
@@ -1020,13 +1010,12 @@ function finishMatch() {
 (async () => {
   try {
     const me = await api('GET', '/api/me');
-    if (me.user_id && me.name) {
-      enterApp();
-    } else {
-      await loadUserPicker();
-    }
-  } catch(e) {
-    await loadUserPicker();
+    userName = me.name;
+    if (!me.user_id)                 showLogin();
+    else if (me.must_change_password) showPasswordScreen(true);
+    else                              enterApp();
+  } catch (e) {
+    showLogin();
   }
 })();
 </script>
